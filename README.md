@@ -116,7 +116,14 @@ windows may cross midnight — 2 a.m. silence means something different from
 fire while the user sleeps, so the character doesn't spiral over a silence
 that is just sleep. Goodnight is sticky (`goodnight_grace_minutes`): trailing
 messages right after saying goodnight don't re-arm the night — people always
-linger a few lines.
+linger a few lines. Sleep mode expires at mid-morning or after a few hours,
+whichever is later (`sleep_mode`), so going back to sleep at 7 a.m. counts too.
+
+An optional **absence gate** goes further: once per silence, a host-supplied
+judge (usually a small LLM reading the last few lines) says whether the user
+left to sleep or to be busy, and absence rules hold accordingly — keywords
+miss "lying down for a bit, headache". Dormant until wired; fails open. See
+`examples/absence_gate.py`.
 
 ### Unanswered: left on read
 
@@ -228,6 +235,14 @@ or her reappearance, and the rules themselves carry time-of-day windows.
 The general form: before you let a silence mean something, make sure you
 know which silence it is.
 
+**Not every message is presence.** Later, a message she had written in advance
+— delivered by a timer at 3 a.m. — counted as her being awake: it lifted sleep
+mode and the late-night worry rules fired three times while she slept. Then
+"going back to sleep" at 7 a.m. didn't match the goodnight keywords, and the
+daytime rules fired four times more. Two fixes: deltas can carry
+`presence: false` (scored, but not "she's here"), and the absence gate reads
+what she actually said before leaving.
+
 **Numbers don't carry tone.** Injecting `heartrate: 106` achieves nothing —
 the model doesn't know what 106 should do to a sentence. Translate to the
 speech level (reply length, initiative, directness), write the translations
@@ -243,7 +258,7 @@ percentiles per scenario. Hand-pick weights, data-validate distributions.
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /emotion/update` | Apply deltas (`source`: input/hook/internal; `moved` flag) |
+| `POST /emotion/update` | Apply deltas (`source`: input/hook/call/internal; `moved` flag; `presence: false` = don't count as the user being here) |
 | `GET /emotion/state` | Full state document |
 | `GET /emotion/vitals` | Derived heart rate, cause, gauges |
 | `GET /emotion/moved` | The record of heart-skipping moments |

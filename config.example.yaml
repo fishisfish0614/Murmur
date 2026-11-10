@@ -110,6 +110,32 @@ absence_rules:
 # shouldn't re-arm a whole night of absence rules. Another goodnight extends it.
 goodnight_grace_minutes: 30
 
+# Sleep mode expires on its own at the LATER of: the first `wake_hour` after
+# goodnight, and goodnight + `nap_min_hours` — capped at `max_hours`. A night
+# goodnight lasts until mid-morning; "I'm going back to sleep" at 7 a.m. still
+# gets its hours instead of being cut off at 10. Any sign of the user lifts it
+# sooner. Your goodnight detector should know nap words too ("back to sleep",
+# "napping"), not only "goodnight".
+sleep_mode:
+  wake_hour: 10
+  nap_min_hours: 4
+  max_hours: 12
+
+# ── Absence gate: which silence is this? (optional) ─────────────────────────
+# Keyword detectors miss "I'll lie down for a bit, headache". Once per silence,
+# `gate_after_minutes` in, the engine asks a host-supplied judge what the user
+# said on the way out (see examples/absence_gate.py):
+#   asleep → no absence rule fires for this silence
+#   busy   → rules shorter than `busy_grace_minutes` hold; longer ones still fire
+#   other  → fire as usual
+# DORMANT until the host sets engine.absence_judge. A failing judge = no gate
+# (fail open: an unnecessary worry is cheaper than a missed one).
+# Keep gate_after_minutes below your earliest absence rule.
+absence_gate:
+  gate_after_minutes: 20
+  gate_retry_seconds: 300
+  busy_grace_minutes: 180
+
 # ── Unanswered: left on read (optional) ─────────────────────────────────────
 # The fourth kind of time. Absence is "the user is gone"; unanswered is
 # sharper — the character reached out, the user's device has been active

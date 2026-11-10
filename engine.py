@@ -14,6 +14,7 @@ import math
 import os
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import yaml
@@ -52,6 +53,9 @@ class EmotionEngine:
         self.last_tick_at = time.time()
         self.session_id = None
         self.snapshot_version = 0
+        self.absence_judge = None    # optional host callable, see _absence_verdict()
+        self.absence_episode = {}    # {anchor, verdict, asked_at} for the current silence
+        self._absence_thread = None
         self.peak_day = ""        # daily peaks per dimension (used by unanswered's
         self.day_peaks = {}       # flare-day multiplier; useful on their own too)
         DATA.mkdir(exist_ok=True)
@@ -84,7 +88,8 @@ class EmotionEngine:
         # unattended reboot at dawn makes absence rules fire on a sleeping user.
         self.last_input_at = saved.get("last_input_at") or self.last_input_at
         self.sleeping_since = saved.get("sleeping_since", 0.0)
-        self.sleeping = bool(saved.get("sleeping")) and time.time() - self.sleeping_since < 12 * 3600
+        self.sleeping = bool(saved.get("sleeping")) and time.time() < self._sleep_until()
+        self.absence_episode = saved.get("absence_episode") or {}
         self.state = {}
         for d, cfg in self.dims.items():
             old = saved.get("dimensions", {}).get(d, cfg.get("initial", 0.0))
@@ -119,6 +124,7 @@ class EmotionEngine:
             "last_tick_at": self.last_tick_at,
             "sleeping": getattr(self, "sleeping", False),
             "sleeping_since": getattr(self, "sleeping_since", 0.0),
+            "absence_episode": self.absence_episode,
             "snapshot_version": self.snapshot_version,
             "peak_day": self.peak_day,
             "day_peaks": self.day_peaks,
@@ -165,10 +171,14 @@ class EmotionEngine:
         return max(0.0, min(1.0, headroom * 2))  # no damping within half range
 
     @_locked
-    def update(self, dimensions, source="input", trigger=""):
+    def update(self, dimensions, source="input", trigger="", presence=True):
         """Single entry point — every delta passes through the same three gates
         (momentum, saturation, per-step cap). Returns the deltas that actually
-        took effect."""
+        took effect.
+
+        `presence=False` applies the delta without counting it as the user being
+        here — for scorer batches, scheduled messages the user wrote in advance,
+        anything that arrives on a timer rather than from a person in the moment."""
         applied = {}
         for dim, delta in dimensions.items():
             if dim not in self.dims:
@@ -187,7 +197,7 @@ class EmotionEngine:
         for d, v in self.state.items():
             if v > self.day_peaks.get(d, 0.0):
                 self.day_peaks[d] = round(v, 4)
-        if source in ("input", "hook"):
+        if presence and source in ("input", "hook", "call"):
             self.last_input_at = time.time()
             # Goodnight stickiness: within the grace window after "goodnight",
             # trailing messages do NOT lift sleep mode — people always linger a
@@ -213,10 +223,11 @@ class EmotionEngine:
         fired = []
         hour = time.localtime().tm_hour
         # Sleep mode (user said goodnight): absence rules hold fire, decay
-        # continues. Expires naturally at mid-morning.
+        # continues. Expires naturally — see _sleep_until().
         sleeping = getattr(self, "sleeping", False)
-        if sleeping and 10 <= hour < 23:
+        if sleeping and now >= self._sleep_until():
             self.sleeping = sleeping = False
+        verdict = None if sleeping else self._absence_verdict(absence_min)
         for rule in ([] if sleeping else self.config.get("absence_rules", [])):
             hours = rule.get("hours")  # optional [start, end); supports crossing midnight
             if hours:
@@ -225,6 +236,8 @@ class EmotionEngine:
                 if not in_window:
                     continue
             if rule["after_minutes"] <= absence_min < rule["after_minutes"] + minutes:
+                if self._absence_hold(verdict, rule):
+                    continue
                 self.update(rule["dimensions"], source="absence", trigger=rule["trigger"])
                 fired.append(rule["trigger"])
         if not sleeping:
@@ -235,6 +248,72 @@ class EmotionEngine:
         self._persist()
         return {"decayed_minutes": round(minutes, 1), "absence_minutes": round(absence_min, 1),
                 "absence_fired": fired}
+
+    def _sleep_until(self):
+        """When sleep mode expires on its own: the later of the first `wake_hour`
+        after goodnight and goodnight + `nap_min_hours`, never past `max_hours`.
+        A night goodnight lasts until mid-morning; a "going back to sleep" at
+        7 a.m. still gets its few hours instead of being cut off at 10."""
+        cfg = self.config.get("sleep_mode", {})
+        since = getattr(self, "sleeping_since", 0.0)
+        if not since:
+            return 0.0
+        t = datetime.fromtimestamp(since)
+        wake = t.replace(hour=cfg.get("wake_hour", 10), minute=0, second=0, microsecond=0)
+        if wake <= t:
+            wake += timedelta(days=1)
+        until = max(wake.timestamp(), since + cfg.get("nap_min_hours", 4) * 3600)
+        return min(until, since + cfg.get("max_hours", 12) * 3600)
+
+    # ---------- absence gate: which silence is this? ----------
+
+    def _absence_verdict(self, absence_min):
+        """Ask the host, once per silence, what the user said on the way out.
+
+        Dormant unless the host wires a callable (see examples/absence_gate.py):
+            engine.absence_judge = lambda last_input_ts: "asleep" | "busy" | "other" | None
+
+        It typically reads the last few lines of the conversation and asks a
+        small LLM. It runs on a background thread (LLMs are slow; tick must not
+        block), starting `gate_after_minutes` into the silence. Until a verdict
+        arrives — or if the judge fails — rules fire as if there were no gate.
+        """
+        cfg = self.config.get("absence_gate")
+        if not cfg or not self.absence_judge:
+            return None
+        anchor = self.last_input_at
+        if self.absence_episode.get("anchor") != anchor:
+            self.absence_episode = {"anchor": anchor, "verdict": None, "asked_at": 0.0}
+        ep = self.absence_episode
+        if ep.get("verdict") or absence_min < cfg.get("gate_after_minutes", 20):
+            return ep.get("verdict")
+        if self._absence_thread and self._absence_thread.is_alive():
+            return None
+        if time.time() - ep.get("asked_at", 0.0) < cfg.get("gate_retry_seconds", 300):
+            return None
+        ep["asked_at"] = time.time()
+        judge = self.absence_judge
+
+        def run():
+            try:
+                v = judge(anchor)
+            except Exception:
+                return
+            if v in ("asleep", "busy", "other"):
+                ep["verdict"] = v
+
+        self._absence_thread = threading.Thread(target=run, daemon=True)
+        self._absence_thread.start()
+        return None
+
+    def _absence_hold(self, verdict, rule):
+        """asleep → hold every absence rule for this silence.
+        busy → hold rules shorter than `busy_grace_minutes`; a very long
+        "busy" is still allowed to be missed."""
+        if verdict == "asleep":
+            return True
+        grace = self.config.get("absence_gate", {}).get("busy_grace_minutes", 180)
+        return verdict == "busy" and rule["after_minutes"] < grace
 
     # ---------- unanswered: left on read ----------
 

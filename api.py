@@ -51,6 +51,7 @@ class Delta(BaseModel):
     dimensions: dict[str, float]
     trigger: str = ""
     moved: bool = False            # a heart-skipping moment; adds a transient spike
+    presence: bool = True          # False = score it, but don't count it as the user being here
 
 
 class EndSession(BaseModel):
@@ -69,7 +70,8 @@ def update(delta: Delta):
                                    ensure_ascii=False) + "\n")
         except Exception:
             pass  # failing to log must not break the spike itself
-    applied = engine.update(delta.dimensions, source=delta.source, trigger=delta.trigger)
+    applied = engine.update(delta.dimensions, source=delta.source, trigger=delta.trigger,
+                            presence=delta.presence)
     return {"applied": applied, "state": engine.state, "mood": engine.mood()}
 
 
